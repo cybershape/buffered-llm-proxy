@@ -895,3 +895,115 @@ func TestPipelineGenerationDurationExcludesTrailingControlEvents(t *testing.T) {
 		t.Fatalf("client duration should exclude trailing control events, got %.1fms", snap.TotalClientDurationMs)
 	}
 }
+
+func TestFastDownstreamToolCallContinuationHasNoEmptyName(t *testing.T) {
+	lines := []string{
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"fn0","arguments":""}}]}}]}`,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"fn1","arguments":""}}]}}]}`,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"x\":"}}]}}]}`,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"y\":"}}]}}]}`,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}`,
+		`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]}}]}`,
+		`data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		"data: [DONE]",
+	}
+
+	pr, pw := io.Pipe()
+	go func() {
+		for _, line := range lines {
+			time.Sleep(2 * time.Millisecond)
+			if _, err := pw.Write([]byte(line + "\n\n")); err != nil {
+				return
+			}
+		}
+		_ = pw.Close()
+	}()
+
+	out := &slowDownstreamWriter{}
+	pipeline := aggregator.NewStreamPipeline(aggregator.DefaultBufferConfig(), nil)
+	if err := pipeline.ProcessStream(context.Background(), pr, out); err != nil {
+		t.Fatalf("err: %v", err)
+	}
+
+	r := sse.NewReader(bytes.NewReader(out.Bytes()))
+	var names [2]map[string]bool
+	var args [2]strings.Builder
+	for i := range names {
+		names[i] = make(map[string]bool)
+	}
+	for {
+		ev, err := r.ReadEvent()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					ToolCalls []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal(ev.Data, &chunk) != nil {
+			continue
+		}
+		for _, ch := range chunk.Choices {
+			for _, tc := range ch.Delta.ToolCalls {
+				if tc.Index < 0 || tc.Index >= len(names) {
+					continue
+				}
+				if tc.Function.Name != "" {
+					names[tc.Index][tc.Function.Name] = true
+				}
+				args[tc.Index].WriteString(tc.Function.Arguments)
+			}
+		}
+		// A tool_calls delta must never carry name as an empty string; the key
+		// must be absent instead (mirrors upstream wire behavior).
+		var rawDelta struct {
+			Choices []struct {
+				Delta struct {
+					ToolCalls []map[string]interface{} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal(ev.Data, &rawDelta) != nil {
+			continue
+		}
+		for _, ch := range rawDelta.Choices {
+			for _, tc := range ch.Delta.ToolCalls {
+				fn, hasFn := tc["function"].(map[string]interface{})
+				if !hasFn {
+					continue
+				}
+				if nameRaw, hasName := fn["name"]; hasName {
+					if name, ok := nameRaw.(string); !ok || name == "" {
+						t.Fatalf("tool_calls delta carries empty name key: %s", ev.Data)
+					}
+				}
+			}
+		}
+	}
+
+	if !names[0]["fn0"] || !names[1]["fn1"] {
+		t.Fatalf("expected fn0/fn1 names to survive, got %v / %v", names[0], names[1])
+	}
+	if len(names[0]) != 1 || len(names[1]) != 1 {
+		t.Fatalf("unexpected extra names: %v / %v", names[0], names[1])
+	}
+	if args[0].String() != `{"x":1}` {
+		t.Fatalf("index 0 args mismatch: %q", args[0].String())
+	}
+	if args[1].String() != `{"y":2}` {
+		t.Fatalf("index 1 args mismatch: %q", args[1].String())
+	}
+}

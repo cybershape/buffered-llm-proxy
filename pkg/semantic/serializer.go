@@ -115,9 +115,24 @@ func (s *Serializer) serializeToolCall(seg *ToolCallSegment) []byte {
 	tcList := make([]map[string]interface{}, 0, len(seg.Order))
 	for _, idx := range seg.Order {
 		call := seg.Calls[idx]
+		if call.FunctionName == "" && call.Arguments == "" {
+			item := map[string]interface{}{
+				"index": call.Index,
+			}
+			if call.ID != "" {
+				item["id"] = call.ID
+			}
+			if call.Type != "" {
+				item["type"] = call.Type
+			}
+			tcList = append(tcList, item)
+			continue
+		}
 		fnMap := map[string]interface{}{
-			"name":      call.FunctionName,
 			"arguments": call.Arguments,
+		}
+		if call.FunctionName != "" {
+			fnMap["name"] = call.FunctionName
 		}
 		item := map[string]interface{}{
 			"index":    call.Index,
